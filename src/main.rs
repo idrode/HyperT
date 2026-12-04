@@ -72,6 +72,13 @@ async fn main() -> Result<()> {
     // Backfill OPCIONAL del historial de OI/delta desde un servidor externo
     // (`--oi-source=URL` o `OI_SOURCE_URL`). Sin la variable, o con el
     // servidor caído, no se lanza nada y todo sigue acumulándose en memoria.
+    // El mismo daemon sirve el footprint de la Vista 2 (tecla f): tarea
+    // aparte que solo pide algo cuando la vista está en modo footprint.
+    let fp_tx = data::backfill::source_url().map(|url| {
+        let (fp_tx, fp_rx) = watch::channel(None);
+        data::footprint::spawn(tx.clone(), url, fp_rx);
+        fp_tx
+    });
     if let Some(url) = data::backfill::source_url() {
         data::backfill::spawn(base, tx.clone(), url, coin_rx);
     }
@@ -98,6 +105,9 @@ async fn main() -> Result<()> {
     // permite re-armar el trading en caliente al activar un relevo de agent,
     // sin reiniciar la app (ver App::rearm_trading_after_relay)
     app.set_trading_ctx(base, tx.clone());
+    if let Some(fp_tx) = fp_tx {
+        app.set_footprint_source(fp_tx);
+    }
     if let Some(agent) = agent {
         let (trade_tx, trade_rx) = mpsc::unbounded_channel();
         data::spawn_orders_watcher(base, tx.clone(), agent.master);

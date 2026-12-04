@@ -1,4 +1,5 @@
 pub mod backfill;
+pub mod footprint;
 pub mod opens;
 pub mod polymarket;
 pub mod types;

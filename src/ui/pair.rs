@@ -15,6 +15,16 @@ use super::whalersi::rsi_zone_color;
 pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let mouse = app.mouse_pos;
     let ind = app.ind;
+    let footprint_mode = app.chart_mode == crate::app::ChartMode::Footprint;
+    // por campos (no `app.current_footprint()`): gfx se presta mutable abajo
+    let fp_view_data = (
+        app.fp.as_ref().and_then(|s| s.fp.as_ref()).filter(|fp| {
+            Some(fp.coin.as_str()) == app.selected_coin.as_deref() && fp.interval == app.interval
+        }),
+        app.fp.as_ref().and_then(|s| s.err.as_deref()),
+        app.has_footprint_source(),
+        app.interval,
+    );
     // el caché de imagen (gfx), el delta y el par se prestan por campos
     // disjuntos de App
     let gfx = &mut app.gfx;
@@ -44,6 +54,26 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     .split(rows[1]);
     // columna izquierda: velas arriba + RSI/ADX/DMI apilado debajo; la vela i
     // ocupa las mismas columnas de pantalla en ambos paneles (mismo eje X)
+    // modo footprint: ocupa toda la columna. El sub-panel TA y el delta por
+    // vela van alineados vela a vela (2 columnas por vela) y el footprint usa
+    // 11 por barra, así que no pueden compartir eje X; el delta por barra ya
+    // va en la última fila del propio footprint.
+    let mut fp_hint = None;
+    if footprint_mode {
+        let (fp, err, has_source, interval) = fp_view_data;
+        fp_hint = Some(super::footprint::draw(
+            f,
+            super::footprint::FpView {
+                coin: &p.meta.name,
+                fp,
+                err,
+                has_source,
+                interval,
+                mouse,
+            },
+            mid_cols[0],
+        ));
+    }
     let ta_h = if mid_cols[0].height >= 8 + TA_PANEL_H {
         TA_PANEL_H
     } else {
@@ -62,17 +92,18 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(delta_h),
     ])
     .split(mid_cols[0]);
-    let hover = p
-        .extra
-        .as_ref()
-        .and_then(|e| taplot::hover_idx(mouse, mid_cols[0], AXIS_W, CANDLE_CELLS, e.candles.len()));
-    draw_price_chart(f, p, hover, left[0]);
-    if ta_h > 0 {
-        draw_ta_panel(f, p, gfx, hover, ind, left[1]);
-    }
-    if delta_h > 0 {
-        let delta = delta.filter(|d| d.coin == p.meta.name);
-        draw_delta_panel(f, p, delta, gfx, hover, left[2]);
+    if !footprint_mode {
+        let hover = p.extra.as_ref().and_then(|e| {
+            taplot::hover_idx(mouse, mid_cols[0], AXIS_W, CANDLE_CELLS, e.candles.len())
+        });
+        draw_price_chart(f, p, hover, left[0]);
+        if ta_h > 0 {
+            draw_ta_panel(f, p, gfx, hover, ind, left[1]);
+        }
+        if delta_h > 0 {
+            let delta = delta.filter(|d| d.coin == p.meta.name);
+            draw_delta_panel(f, p, delta, gfx, hover, left[2]);
+        }
     }
     draw_funding_chart(f, p, mid_cols[1]);
 
@@ -94,6 +125,10 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         theme::c().accent_cyan,
         bottom[1],
     );
+    // tick sugerido por este frame → próxima petición al daemon
+    if let Some(h) = fp_hint {
+        app.fp_tick_hint = h;
+    }
 }
 
 fn draw_summary(f: &mut Frame, p: &PairState, area: Rect) {

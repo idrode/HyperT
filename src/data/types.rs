@@ -453,6 +453,12 @@ pub enum DataMsg {
         oi: Vec<BackfillOi>,
         delta: Vec<BackfillDelta>,
     },
+    /// Respuesta del daemon a una petición de footprint (Vista 2). `req` es la
+    /// petición tal cual se hizo, para descartar respuestas ya obsoletas.
+    Footprint {
+        req: super::footprint::FpReq,
+        res: Result<super::footprint::Footprint, String>,
+    },
     /// Probabilidades de la próxima decisión del FOMC según Polymarket
     /// (Vista 6). Contexto informativo, DESACOPLADO del score compuesto.
     FedOdds(super::polymarket::FedOdds),

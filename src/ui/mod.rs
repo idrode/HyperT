@@ -2,6 +2,7 @@ mod exec;
 mod flow;
 pub mod fmt;
 mod fondos;
+mod footprint;
 mod heatmap;
 mod help;
 mod indsel;
@@ -139,7 +140,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     } else {
         match app.view {
             View::Ranking => s.foot_ranking,
-            View::Pair | View::WhaleRsi => s.foot_pair,
+            View::Pair => s.foot_pair,
+            View::WhaleRsi => s.foot_whalersi,
             View::Heatmap => s.foot_heatmap,
             View::Whales => s.foot_whales,
             View::Wallet => s.foot_wallet,

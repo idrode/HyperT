@@ -1202,6 +1202,22 @@ impl Ind3Sel {
     }
 }
 
+/// Gráfico principal de la Vista 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartMode {
+    Candles,
+    Footprint,
+}
+
+/// Estado del footprint servido por el daemon (Vista 2).
+#[derive(Debug, Clone)]
+pub struct FpState {
+    pub fp: Option<crate::data::footprint::Footprint>,
+    /// Último error del daemon (se muestra junto a los datos que sigan
+    /// valiendo, nunca los sustituye en silencio).
+    pub err: Option<String>,
+}
+
 pub struct App {
     pub pairs: HashMap<String, PairState>,
     pub view: View,
@@ -1224,6 +1240,16 @@ pub struct App {
     pub ind3: Ind3Sel,
     /// Selector de indicadores abierto (Vistas 2 y 3): fila con el cursor.
     pub ind_ui: Option<usize>,
+    /// Gráfico principal de la Vista 2: velas o footprint (tecla `f`).
+    pub chart_mode: ChartMode,
+    /// Último footprint recibido del daemon (y último error, si lo hubo).
+    pub fp: Option<FpState>,
+    /// Tick sugerido por el último frame del footprint (filas disponibles vs.
+    /// rango visible), para que el daemon agregue ya en el servidor.
+    pub fp_tick_hint: Option<f64>,
+    /// Petición de footprint hacia la tarea del daemon. None = sin
+    /// `--oi-source` (la Vista 2 lo explica en vez de quedarse cargando).
+    fp_tx: Option<watch::Sender<Option<crate::data::footprint::FpReq>>>,
     /// ¿El frame recién dibujado pintó algún overlay (ayuda, buscador, modal)?
     /// Lo marcan los propios sitios de dibujo (por eso `Cell`: varios reciben
     /// `&App`), y el bucle de `tui` lo usa para forzar un redibujado completo
@@ -1603,7 +1629,64 @@ impl App {
             coin_tx,
             wc_tx,
             trading_ctx: None,
+            chart_mode: ChartMode::Candles,
+            fp: None,
+            fp_tick_hint: None,
+            fp_tx: None,
         }
+    }
+
+    /// Canal hacia la tarea de footprint del daemon. Lo fija `main` solo si
+    /// hay `--oi-source`.
+    pub fn set_footprint_source(
+        &mut self,
+        tx: watch::Sender<Option<crate::data::footprint::FpReq>>,
+    ) {
+        self.fp_tx = Some(tx);
+    }
+
+    pub fn has_footprint_source(&self) -> bool {
+        self.fp_tx.is_some()
+    }
+
+    /// Lo que hay que pedir al daemon ahora mismo: solo con la Vista 2 en
+    /// modo footprint y una temporalidad que el daemon graba.
+    fn wanted_footprint(&self) -> Option<crate::data::footprint::FpReq> {
+        if self.view != View::Pair
+            || self.chart_mode != ChartMode::Footprint
+            || !crate::data::footprint::supported(self.interval)
+        {
+            return None;
+        }
+        Some(crate::data::footprint::FpReq {
+            coin: self.selected_coin.clone()?,
+            interval: self.interval,
+            tick: self.fp_tick_hint,
+        })
+    }
+
+    fn sync_footprint_req(&mut self) {
+        let want = self.wanted_footprint();
+        if let Some(tx) = &self.fp_tx {
+            tx.send_if_modified(|v| {
+                if *v != want {
+                    *v = want;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn toggle_chart_mode(&mut self) {
+        self.chart_mode = match self.chart_mode {
+            ChartMode::Candles => ChartMode::Footprint,
+            ChartMode::Footprint => ChartMode::Candles,
+        };
+        // el tick sugerido depende del rango/alto del frame: que lo recalcule
+        self.fp_tick_hint = None;
+        self.sync_footprint_req();
     }
 
     /// Red + canal de datos que permiten re-armar el trading en caliente al
@@ -1776,6 +1859,35 @@ impl App {
                     }
                     if let Some(st) = &mut self.delta {
                         st.push(buy_ntl, sell_ntl, t_ms);
+                    }
+                }
+            }
+            DataMsg::Footprint { req, res } => {
+                // respuesta de una petición ya superada (cambio de par/TF)
+                let cur = self.wanted_footprint();
+                if cur
+                    .as_ref()
+                    .is_none_or(|c| c.coin != req.coin || c.interval != req.interval)
+                {
+                    return;
+                }
+                let same = |fp: &crate::data::footprint::Footprint| {
+                    fp.coin == req.coin && fp.interval == req.interval
+                };
+                match res {
+                    Ok(fp) => {
+                        self.fp = Some(FpState {
+                            fp: Some(fp),
+                            err: None,
+                        })
+                    }
+                    // un fallo puntual no borra lo ya pintado del mismo par/TF
+                    Err(e) => {
+                        let keep = self.fp.take().and_then(|s| s.fp).filter(same);
+                        self.fp = Some(FpState {
+                            fp: keep,
+                            err: Some(e),
+                        });
                     }
                 }
             }
@@ -2585,6 +2697,7 @@ impl App {
         if matches!(self.view, View::Pair | View::WhaleRsi) {
             self.request_extra(false);
         }
+        self.sync_footprint_req();
     }
 
     fn cycle_interval(&mut self) {
@@ -4306,6 +4419,7 @@ impl App {
                 KeyCode::Char('i') => self.cycle_interval(),
                 KeyCode::Char('u') => self.request_extra(true),
                 KeyCode::Char('o') => self.ind_ui = Some(0),
+                KeyCode::Char('f') if self.view == View::Pair => self.toggle_chart_mode(),
                 _ => {}
             },
             View::Heatmap => match key.code {
@@ -4694,6 +4808,75 @@ mod tests {
         press(&mut app, KeyCode::Char('o'));
         assert_eq!(app.ind_ui, None);
         assert!(!app.ind.rsi && app.ind.trix, "selección de Vista 2 intacta");
+    }
+
+    /// Tecla f (solo Vista 2): alterna velas ⇄ footprint; el daemon solo
+    /// recibe petición en modo footprint, con TF grabada, y deja de recibirla
+    /// al salir de la vista. Respuestas de otro par/TF se descartan y un
+    /// fallo puntual no borra lo ya pintado.
+    #[test]
+    fn footprint_toggle_peticion_y_respuestas() {
+        use crate::data::footprint::{Footprint, FpReq};
+        let (mut app, ..) = test_app();
+        let (fp_tx, fp_rx) = watch::channel(None);
+        app.set_footprint_source(fp_tx);
+        app.selected_coin = Some("BTC".into());
+        app.interval = Interval::M5;
+
+        // en Vista 3 la f no hace nada
+        app.view = View::WhaleRsi;
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.chart_mode, ChartMode::Candles);
+
+        app.view = View::Pair;
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.chart_mode, ChartMode::Footprint);
+        let req = fp_rx.borrow().clone().expect("petición enviada");
+        assert_eq!(req.coin, "BTC");
+        assert_eq!(req.interval, Interval::M5);
+
+        let fp = |coin: &str, iv| Footprint {
+            coin: coin.into(),
+            interval: iv,
+            base_tick: 5.0,
+            tick: 5.0,
+            bars: vec![],
+        };
+        let resp = |coin: &str, iv, res| DataMsg::Footprint {
+            req: FpReq {
+                coin: coin.into(),
+                interval: iv,
+                tick: None,
+            },
+            res,
+        };
+        // respuesta obsoleta (otro par) → descartada
+        app.apply_msg(resp("ETH", Interval::M5, Ok(fp("ETH", Interval::M5))));
+        assert!(app.fp.is_none());
+        app.apply_msg(resp("BTC", Interval::M5, Ok(fp("BTC", Interval::M5))));
+        assert!(app.fp.as_ref().unwrap().fp.is_some());
+        // fallo puntual: se conserva el dato y se anota el error
+        app.apply_msg(resp("BTC", Interval::M5, Err("timeout".into())));
+        let st = app.fp.as_ref().unwrap();
+        assert!(st.fp.is_some());
+        assert_eq!(st.err.as_deref(), Some("timeout"));
+
+        // TF que el daemon no graba → no se le pide nada
+        app.interval = Interval::H4;
+        app.tick_refresh();
+        assert!(fp_rx.borrow().is_none());
+        app.interval = Interval::M5;
+        app.tick_refresh();
+        assert!(fp_rx.borrow().is_some());
+        // salir de la vista deja de pedir
+        app.view = View::Ranking;
+        app.tick_refresh();
+        assert!(fp_rx.borrow().is_none());
+        // volver a velas también
+        app.view = View::Pair;
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.chart_mode, ChartMode::Candles);
+        assert!(fp_rx.borrow().is_none());
     }
 
     fn connect_on(app: &mut App, addr: &str, chain: &str) {
